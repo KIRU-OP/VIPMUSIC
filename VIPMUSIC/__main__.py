@@ -49,7 +49,13 @@ async def init():
     await app.start()
 
     for all_module in ALL_MODULES:
-        imported_module = importlib.import_module(all_module)
+        try:
+            imported_module = importlib.import_module(all_module)
+        except Exception:
+            LOGGER("VIPMUSIC.plugins").exception(
+                "Unable to import plugin module: %s", all_module
+            )
+            continue
 
         if hasattr(imported_module, "__MODULE__") and imported_module.__MODULE__:
             if hasattr(imported_module, "__HELP__") and imported_module.__HELP__:

@@ -1,18 +1,9 @@
 #
-# Copyright (C) 2024 by THE-VIP-BOY-OP@Github, < https://github.com/THE-VIP-BOY-OP >.
+# Safe external plugin loader for VIPMUSIC.
+# External code is kept in an isolated directory; existing project files are never deleted.
 #
-# This file is part of < https://github.com/THE-VIP-BOY-OP/VIP-MUSIC > project,
-# and is released under the MIT License.
-# Please see < https://github.com/THE-VIP-BOY-OP/VIP-MUSIC/blob/master/LICENSE >
-#
-# All rights reserved.
-#
-
 import glob
-import importlib
-import logging
 import os
-import shutil
 import subprocess
 import sys
 from os.path import abspath, dirname, isfile, join
@@ -21,95 +12,86 @@ from config import EXTRA_PLUGINS, EXTRA_PLUGINS_FOLDER, EXTRA_PLUGINS_REPO
 from VIPMUSIC import LOGGER
 
 logger = LOGGER(__name__)
-
-
-if EXTRA_PLUGINS_FOLDER in os.listdir():
-    shutil.rmtree(EXTRA_PLUGINS_FOLDER)
-
-if "utils" in os.listdir():
-    shutil.rmtree("utils")
-
 ROOT_DIR = abspath(join(dirname(__file__), "..", ".."))
 
-EXTERNAL_REPO_PATH = join(ROOT_DIR, EXTRA_PLUGINS_FOLDER)
+# These upstream modules contain unsafe side effects or credential disclosure.
+# They remain in the external repository but are intentionally not imported.
+DISABLED_EXTRA_MODULES = {
+    "filter",       # upstream version exposes bot/database/session secrets via /starts
+    "init",         # continuously attempts to add an assistant bot to existing dialogs
+    "remote",       # self-promotion/demotion commands
+    "filemanager",  # remote filesystem deletion and inspection commands
+    "downloadrepo", # unrestricted remote repository downloads
+}
 
-extra_plugins_enabled = EXTRA_PLUGINS.lower() == "true"
+def _external_path():
+    folder = EXTRA_PLUGINS_FOLDER or "extra_plugins"
+    candidate = abspath(join(ROOT_DIR, folder))
+    if os.path.commonpath([ROOT_DIR, candidate]) != ROOT_DIR or candidate == ROOT_DIR:
+        raise ValueError("EXTRA_PLUGINS_FOLDER must be a directory inside the project root.")
+    return candidate
 
-if extra_plugins_enabled:
-    if not os.path.exists(EXTERNAL_REPO_PATH):
-        with open(os.devnull, "w") as devnull:
-            clone_result = subprocess.run(
-                ["git", "clone", EXTRA_PLUGINS_REPO, EXTERNAL_REPO_PATH],
-                stdout=devnull,
-                stderr=subprocess.PIPE,
-            )
-            if clone_result.returncode != 0:
-                logger.error(
-                    f"Error cloning external plugins repository: {clone_result.stderr.decode()}"
-                )
+EXTERNAL_REPO_PATH = _external_path()
+extra_plugins_enabled = str(EXTRA_PLUGINS).lower() == "true"
 
-    utils_source_path = join(EXTERNAL_REPO_PATH, "utils")
-    utils_target_path = join(ROOT_DIR, "utils")
-    if os.path.isdir(utils_source_path):
-        if not os.path.exists(utils_target_path):
-            os.rename(utils_source_path, utils_target_path)
-        else:
-            for root, dirs, files in os.walk(utils_source_path):
-                relative_path = os.path.relpath(root, utils_source_path)
-                target_dir = os.path.join(utils_target_path, relative_path)
-                os.makedirs(target_dir, exist_ok=True)
-                for file in files:
-                    source_file = os.path.join(root, file)
-                    target_file = os.path.join(target_dir, file)
-                    if not os.path.exists(target_file):
-                        os.rename(source_file, target_file)
+def _prepare_external_repo():
+    if not extra_plugins_enabled:
+        return False
+    if os.path.isdir(EXTERNAL_REPO_PATH):
+        if not os.path.isdir(join(EXTERNAL_REPO_PATH, ".git")):
+            logger.error("Extra plugin path exists but is not a Git repository: %s", EXTERNAL_REPO_PATH)
+            return False
+        return True
 
-    if os.path.isdir(utils_target_path):
-        sys.path.append(utils_target_path)
+    os.makedirs(dirname(EXTERNAL_REPO_PATH), exist_ok=True)
+    result = subprocess.run(
+        ["git", "clone", "--depth", "1", EXTRA_PLUGINS_REPO, EXTERNAL_REPO_PATH],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        logger.error("Unable to clone extra plugins: %s", result.stderr.strip())
+        return False
+    return True
 
-    requirements_path = join(EXTERNAL_REPO_PATH, "requirements.txt")
-    if os.path.isfile(requirements_path):
-        with open(os.devnull, "w") as devnull:
-            install_result = subprocess.run(
-                ["pip", "install", "-r", requirements_path],
-                stdout=devnull,
-                stderr=subprocess.PIPE,
-            )
-            if install_result.returncode != 0:
-                logger.error(
-                    f"Error installing requirements for external plugins: {install_result.stderr.decode()}"
-                )
-
+def _module_names(work_dir, package_prefix, external=False):
+    modules = []
+    if not os.path.isdir(work_dir):
+        return modules
+    for root, _, filenames in os.walk(work_dir):
+        for filename in filenames:
+            if not filename.endswith(".py") or filename == "__init__.py":
+                continue
+            stem = filename[:-3]
+            if external and stem in DISABLED_EXTRA_MODULES:
+                logger.warning("Skipping disabled external plugin: %s", stem)
+                continue
+            if not stem.isidentifier():
+                logger.warning("Skipping invalid Python module filename: %s", filename)
+                continue
+            full_path = join(root, filename)
+            if not isfile(full_path):
+                continue
+            relative = os.path.relpath(full_path, work_dir)[:-3]
+            parts = relative.split(os.sep)
+            if any(not part.isidentifier() for part in parts):
+                continue
+            modules.append(package_prefix + "." + ".".join(parts))
+    return modules
 
 def __list_all_modules():
-    main_repo_plugins_dir = dirname(__file__)
-    work_dirs = [main_repo_plugins_dir]
+    modules = _module_names(dirname(__file__), "VIPMUSIC.plugins")
+    if extra_plugins_enabled and _prepare_external_repo():
+        # Put the external repository first so its own 'utils' package resolves
+        # without moving or overwriting VIPMUSIC's files.
+        if EXTERNAL_REPO_PATH not in sys.path:
+            sys.path.insert(0, EXTERNAL_REPO_PATH)
+        external_plugins = join(EXTERNAL_REPO_PATH, "plugins")
+        logger.info("Loading compatible extra plugins from %s", EXTRA_PLUGINS_REPO)
+        modules.extend(_module_names(external_plugins, "extra_plugins.plugins", external=True))
+    return sorted(set(modules))
 
-    if extra_plugins_enabled:
-        logger.info("Loading extra plugins...")
-        work_dirs.append(join(EXTERNAL_REPO_PATH, "plugins"))
-
-    all_modules = []
-
-    for work_dir in work_dirs:
-        mod_paths = glob.glob(join(work_dir, "*.py"))
-        mod_paths += glob.glob(join(work_dir, "*/*.py"))
-
-        modules = [
-            (
-                (
-                    (f.replace(main_repo_plugins_dir, "VIPMUSIC.plugins")).replace(
-                        EXTERNAL_REPO_PATH, EXTRA_PLUGINS_FOLDER
-                    )
-                ).replace(os.sep, ".")
-            )[:-3]
-            for f in mod_paths
-            if isfile(f) and f.endswith(".py") and not f.endswith("__init__.py")
-        ]
-        all_modules.extend(modules)
-
-    return all_modules
-
-
-ALL_MODULES = sorted(__list_all_modules())
+ALL_MODULES = __list_all_modules()
 __all__ = ALL_MODULES + ["ALL_MODULES"]
