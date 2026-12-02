@@ -23,6 +23,14 @@ DISABLED_EXTRA_MODULES = {
     "remote",       # remote self-promotion/demotion in arbitrary groups
     "filemanager",  # arbitrary local file inspection/deletion
     "downloadrepo", # arbitrary remote repository cloning and archiving on the host
+    "voicechat",    # leaks credentials and uses eval for math expressions
+    "Upgrade",      # stores GitHub tokens and uploads arbitrary repositories
+    "ban",          # bulk moderation operations
+    "autobroadcast",# unattended bulk messaging
+    "tagall",       # bulk tagging/spam
+    "single_tag",   # bulk tagging/spam
+    "bot_add",      # automatic bot invitations
+    "zombies",      # bulk member-removal functionality
     "ban",          # includes bulk-ban-all functionality
     "autobroadcast",# unattended bulk messaging
     "tagall",       # bulk user tagging/spam
